@@ -55,7 +55,27 @@ func Layout(html *tree.HTML, stylesheets []tree.CSS, presentationalHints bool, f
 	rootBox := bo.BuildFormattingStructure(html.Root, context.styleFor, context.resolver,
 		html.BaseUrl, &context.TargetCollector, counterStyle, &context.footnotes)
 
-	return layoutDocument(html, rootBox, context, -1)
+	pages := layoutDocument(html, rootBox, context, -1)
+	context.release()
+	return pages
+}
+
+// release drops the data only needed during the layout.
+//
+// The computed styles keep a reference to the context (to measure text), so that
+// without this, the whole layout state would stay in memory until
+// the pages are drawn.
+func (context *layoutContext) release() {
+	context.styleFor = nil
+	context.pageMaker = nil
+	context.tables = nil
+	context.runningElements = nil
+	context.brokenOutOfFlow = nil
+	context.stringSet = nil
+	context.TargetCollector = tree.TargetCollector{}
+	context.excludedShapes, context.excludedShapesLists = nil, nil
+	context.footnotes, context.currentPageFootnotes, context.reportedFootnotes = nil, nil, nil
+	context.currentFootnoteArea = nil
 }
 
 // Initialize “context.pageMaker“.
