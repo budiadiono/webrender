@@ -207,14 +207,17 @@ type matchResult struct {
 	pseudoType  string
 	payload     []validation.Declaration
 	specificity selector.Specificity
+	index       int // position of the selector in the matcher
 }
 
 func (m matcher) match(element *html.Node) (out []matchResult) {
+	index := 0
 	for _, mat := range m {
 		for _, sel := range mat.selector {
 			if sel.Match(element) {
-				out = append(out, matchResult{specificity: sel.Specificity(), pseudoType: sel.PseudoElement(), payload: mat.declarations})
+				out = append(out, matchResult{specificity: sel.Specificity(), pseudoType: sel.PseudoElement(), payload: mat.declarations, index: index})
 			}
+			index++
 		}
 	}
 	return

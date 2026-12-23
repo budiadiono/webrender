@@ -13,8 +13,11 @@
 package tree
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -82,37 +85,50 @@ func newStyleFor(html *HTML, sheets []sheet, presentationalHints bool,
 	// styles before their children, for inheritance.
 
 	// Iterate on all elements, even if there is no cascaded style for them.
+	//
+	// Many elements (think of table cells) match exactly the same selectors :
+	// they share the same cascaded style, which is never modified afterwards.
+	var (
+		matched     []sheetMatch
+		pseudoTypes []string
+		signature   []byte
+		shared      = map[string]cascadedStyle{}
+	)
 	iter := html.Root.Iter()
 	for iter.HasNext() {
 		element := iter.Next()
-		for _, sh := range sheets {
-			// sheet, origin, sheetSpecificity
-			// Add declarations for matched elements
-			matchedSelectors := sh.sheet.matcher.match(element.AsHtmlNode())
-
-			for _, sel := range matchedSelectors {
-				// specificity, order, pseudoType, declarations = selector
-				specificity := sel.specificity
-				if len(sh.specificity) == 3 {
-					specificity = selector.Specificity{sh.specificity[0], sh.specificity[1], sh.specificity[2]}
-				}
-				key := element.ToKey(sel.pseudoType)
-				style, in := out.cascadedStyles[key]
-				if !in {
-					style = cascadedStyle{}
-					out.cascadedStyles[key] = style
-				}
-
-				for _, decl := range sel.payload {
-					// name, values, importance = decl
-					precedence := declarationPrecedence(sh.origin, decl.Important)
-					we := weight{precedence: precedence, specificity: specificity}
-					oldWeight := style[decl.Name].weight
-					if oldWeight.isNone() || oldWeight.Less(we) {
-						style[decl.Name] = weigthedValue{weight: we, value: decl.Value, shortand: decl.Shortand}
-					}
+		matched, pseudoTypes = matched[:0], pseudoTypes[:0]
+		for sheetIndex, sh := range sheets {
+			for _, sel := range sh.sheet.matcher.match(element.AsHtmlNode()) {
+				matched = append(matched, sheetMatch{sel, sheetIndex})
+				if !slices.Contains(pseudoTypes, sel.pseudoType) {
+					pseudoTypes = append(pseudoTypes, sel.pseudoType)
 				}
 			}
+		}
+
+		for _, pseudoType := range pseudoTypes {
+			key := element.ToKey(pseudoType)
+			if style, in := out.cascadedStyles[key]; in {
+				// the element has a "style" attribute (or presentational hints)
+				applyMatches(style, matched, pseudoType, sheets)
+				continue
+			}
+
+			signature = signature[:0]
+			for _, m := range matched {
+				if m.pseudoType == pseudoType {
+					signature = binary.AppendUvarint(signature, uint64(m.sheet))
+					signature = binary.AppendUvarint(signature, uint64(m.index))
+				}
+			}
+			style, in := shared[string(signature)]
+			if !in {
+				style = cascadedStyle{}
+				applyMatches(style, matched, pseudoType, sheets)
+				shared[string(signature)] = style
+			}
+			out.cascadedStyles[key] = style
 		}
 		out.setComputedStyles(element, (*utils.HTMLNode)(element.Parent), html.Root, "", html.BaseUrl,
 			targetColllector)
@@ -142,6 +158,37 @@ func newStyleFor(html *HTML, sheets []sheet, presentationalHints bool,
 	}
 
 	return &out
+}
+
+// sheetMatch is a selector matching an element, coming from
+// the style sheet at index [sheet]
+type sheetMatch struct {
+	matchResult
+	sheet int
+}
+
+// applyMatches adds to [style] the declarations of the selectors in [matched]
+// which apply to [pseudoType].
+func applyMatches(style cascadedStyle, matched []sheetMatch, pseudoType string, sheets []sheet) {
+	for _, sel := range matched {
+		if sel.pseudoType != pseudoType {
+			continue
+		}
+		sh := sheets[sel.sheet]
+		specificity := sel.specificity
+		if len(sh.specificity) == 3 {
+			specificity = selector.Specificity{sh.specificity[0], sh.specificity[1], sh.specificity[2]}
+		}
+		for _, decl := range sel.payload {
+			// name, values, importance = decl
+			precedence := declarationPrecedence(sh.origin, decl.Important)
+			we := weight{precedence: precedence, specificity: specificity}
+			oldWeight := style[decl.Name].weight
+			if oldWeight.isNone() || oldWeight.Less(we) {
+				style[decl.Name] = weigthedValue{weight: we, value: decl.Value, shortand: decl.Shortand}
+			}
+		}
+	}
 }
 
 // Set the computed values of styles to “Element“.
@@ -246,75 +293,153 @@ var (
 	_ pr.ElementStyle = (*AnonymousStyle)(nil)
 )
 
+// number of words needed to store one bit per known property
+const propsBitsLen = (pr.NbProperties + 63) / 64
+
+type propsBits [propsBitsLen]uint64
+
+func (b *propsBits) has(k pr.KnownProp) bool { return b[k/64]&(1<<(k%64)) != 0 }
+func (b *propsBits) add(k pr.KnownProp)      { b[k/64] |= 1 << (k % 64) }
+func (b *propsBits) remove(k pr.KnownProp)   { b[k/64] &^= 1 << (k % 64) }
+
+// rank returns the number of properties in the set lower than [k]
+func (b *propsBits) rank(k pr.KnownProp) int {
+	n := 0
+	for _, w := range b[:k/64] {
+		n += bits.OnesCount64(w)
+	}
+	return n + bits.OnesCount64(b[k/64]&(1<<(k%64)-1))
+}
+
+// initialValues is the same as [pr.InitialValues], with a faster access
+var initialValues [pr.NbProperties]pr.CssProperty
+
+// hasPlainInitialValue is true for the properties whose computed value is
+// the initial value when the element has no declaration for them.
+var hasPlainInitialValue [pr.NbProperties]bool
+
+func init() {
+	for k, v := range pr.InitialValues {
+		initialValues[k] = v
+		hasPlainInitialValue[k] = !pr.Inherited.Has(k) && !pr.InitialNotComputed.Has(k) &&
+			!k.IsTextDecoration() && k != pr.PPage
+	}
+}
+
+// propsCache stores the properties already computed for one element.
+//
+// There is one cache per element (and per anonymous box), so its size matters :
+// only the properties actually set use memory, and the ones
+// equal to their initial value use only one bit.
 type propsCache struct {
-	known []pr.CssProperty
+	stored  propsBits // properties in [known]
+	initial propsBits // properties with their initial value, not in [known]
+
+	known []pr.CssProperty // sorted by property
 	vars  map[string]pr.CssProperty
 }
 
-func newPropsCache() propsCache {
-	return propsCache{
-		vars: make(map[string]pr.CssProperty),
-	}
-}
-
-func (c propsCache) get(key pr.PropKey) (out pr.CssProperty, ok bool) {
+func (c *propsCache) get(key pr.PropKey) (out pr.CssProperty, ok bool) {
 	if k := key.KnownProp; k != 0 {
-		if int(k) >= len(c.known) {
-			return
+		if c.stored.has(k) {
+			return c.known[c.stored.rank(k)], true
 		}
-		out = c.known[k]
-		ok = out != nil
-	} else {
-		out, ok = c.vars[key.Var]
+		if c.initial.has(k) {
+			return initialValues[k], true
+		}
+		return nil, false
 	}
+	out, ok = c.vars[key.Var]
 	return
 }
 
-func (c *propsCache) setKnown(k_ pr.KnownProp, value pr.CssProperty) {
-	k := int(k_)
-	L := len(c.known)
-	if k < L {
-		c.known[k] = value
-	} else { // grow to at least k+1
-		if cap(c.known) < k+1 {
-			c.known = append(c.known, make([]pr.CssProperty, k+1-L)...)
-		}
-		c.known = c.known[:k+1]
-		c.known[k] = value
+func (c *propsCache) setKnown(k pr.KnownProp, value pr.CssProperty) {
+	index := c.stored.rank(k)
+	if c.stored.has(k) {
+		c.known[index] = value
+		return
 	}
+	c.initial.remove(k)
+	c.stored.add(k)
+	if len(c.known) == cap(c.known) { // grow by a small, fixed amount
+		known := make([]pr.CssProperty, len(c.known), len(c.known)+8)
+		copy(known, c.known)
+		c.known = known
+	}
+	c.known = append(c.known, nil)
+	copy(c.known[index+1:], c.known[index:])
+	c.known[index] = value
+}
+
+// setInitial is the same as setKnown(k, pr.InitialValues[k])
+func (c *propsCache) setInitial(k pr.KnownProp) {
+	c.delete(k.Key())
+	c.initial.add(k)
 }
 
 func (c *propsCache) Set(key pr.PropKey, value pr.CssProperty) {
 	if key.KnownProp != 0 {
 		c.setKnown(key.KnownProp, value)
 	} else {
+		if c.vars == nil {
+			c.vars = make(map[string]pr.CssProperty)
+		}
 		c.vars[key.Var] = value
 	}
 }
 
-func (c propsCache) delete(key pr.PropKey) {
-	if k := int(key.KnownProp); k != 0 {
-		if k >= len(c.known) {
-			return
+func (c *propsCache) delete(key pr.PropKey) {
+	if k := key.KnownProp; k != 0 {
+		c.initial.remove(k)
+		if c.stored.has(k) {
+			index := c.stored.rank(k)
+			copy(c.known[index:], c.known[index+1:])
+			c.known[len(c.known)-1] = nil
+			c.known = c.known[:len(c.known)-1]
+			c.stored.remove(k)
 		}
-		c.known[key.KnownProp] = nil
 	} else {
 		delete(c.vars, key.Var)
 	}
 }
 
 func (c *propsCache) updateWith(other propsCache) {
-	if Lo, Lc := len(other.known), len(c.known); Lo > Lc {
-		c.known = append(c.known, make([]pr.CssProperty, Lo-Lc)...)
-	}
-	for k, v := range other.known {
-		if v != nil {
-			c.known[k] = v
+	for k := pr.KnownProp(1); k < pr.NbProperties; k++ {
+		if other.initial.has(k) {
+			c.setInitial(k)
+		} else if other.stored.has(k) {
+			c.setKnown(k, other.known[other.stored.rank(k)])
 		}
 	}
 	for k, v := range other.vars {
-		c.vars[k] = v
+		c.Set(pr.PropKey{Var: k}, v)
 	}
+}
+
+// inheritVariables returns the custom properties defined by [cascaded],
+// or inherited from [parentStyle].
+// The returned map may be shared with the parent, and must not be modified.
+func inheritVariables(parentStyle pr.ElementStyle, cascaded cascadedStyle) map[string]pr.RawTokens {
+	var inherited, out map[string]pr.RawTokens
+	if parentStyle != nil {
+		inherited = parentStyle.Variables()
+	}
+	for k, v := range cascaded {
+		if k.Var == "" {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]pr.RawTokens, len(inherited)+1)
+			for name, value := range inherited {
+				out[name] = value
+			}
+		}
+		out[k.Var] = v.value.(pr.RawTokens)
+	}
+	if out == nil {
+		return inherited
+	}
+	return out
 }
 
 // ComputedStyle provides on demand access of computed properties
@@ -342,9 +467,7 @@ func newComputedStyle(parentStyle pr.ElementStyle, cascaded cascadedStyle,
 	element Element, pseudoType string, rootStyle pr.StyleAccessor, baseUrl string, textContext text.TextLayoutContext,
 ) *ComputedStyle {
 	out := &ComputedStyle{
-		propsCache: newPropsCache(),
-
-		variables:   make(map[string]pr.RawTokens),
+		variables:   inheritVariables(parentStyle, cascaded),
 		textContext: textContext,
 		parentStyle: parentStyle,
 		cascaded:    cascaded,
@@ -354,17 +477,6 @@ func newComputedStyle(parentStyle pr.ElementStyle, cascaded cascadedStyle,
 		baseUrl:     baseUrl,
 	}
 
-	// inherit the variables
-	if parentStyle != nil {
-		for k, v := range parentStyle.Variables() {
-			out.variables[k] = v
-		}
-	}
-	for k, v := range cascaded {
-		if k.Var != "" {
-			out.variables[k.Var] = v.value.(pr.RawTokens)
-		}
-	}
 	// inherit the cache
 	if parentStyle != nil {
 		out.cache = parentStyle.Cache()
@@ -480,6 +592,13 @@ func (c *ComputedStyle) Get(key pr.PropKey) pr.CssProperty {
 		return v
 	}
 
+	if k := key.KnownProp; hasPlainInitialValue[k] {
+		if _, isCascaded := c.cascaded[key]; !isCascaded {
+			c.setInitial(k)
+			return initialValues[k]
+		}
+	}
+
 	value, save := c.cascadeValue(key)
 
 	if save {
@@ -534,15 +653,8 @@ type AnonymousStyle struct {
 
 func newAnonymousStyle(parentStyle pr.ElementStyle) *AnonymousStyle {
 	out := &AnonymousStyle{
-		propsCache:  newPropsCache(),
 		parentStyle: parentStyle,
-		variables:   make(map[string]pr.RawTokens),
-	}
-	// inherit the variables
-	if parentStyle != nil {
-		for k, v := range parentStyle.Variables() {
-			out.variables[k] = v
-		}
+		variables:   inheritVariables(parentStyle, nil),
 	}
 	// inherit the cache
 	if parentStyle != nil {
@@ -592,7 +704,8 @@ func (a *AnonymousStyle) Get(key pr.PropKey) pr.CssProperty {
 	} else if key.KnownProp.IsTextDecoration() {
 		value = textDecoration(key.KnownProp, pr.InitialValues[key.KnownProp], a.parentStyle.Get(key), false)
 	} else {
-		value = pr.InitialValues[key.KnownProp]
+		a.setInitial(key.KnownProp)
+		return initialValues[key.KnownProp]
 	}
 
 	a.propsCache.Set(key, value) // caches the value
