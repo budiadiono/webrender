@@ -1833,7 +1833,7 @@ func TestFlexGrowInFlexColumn(t *testing.T) {
 	html := unpack1(page)
 	body := unpack1(html)
 	main := unpack1(body)
-	_, div, _ := unpack3(main)
+	div := unpack1(main)
 	assertEquals(t, body.Box().Height, div.Box().Height, Fl(5))
 	assertEquals(t, body.Box().Width, div.Box().Width, Fl(10))
 	tu.AssertEqual(t, body.Box().MarginWidth(), Fl(14))
@@ -2011,4 +2011,23 @@ func TestFlexImageMinWidth(t *testing.T) {
 	article := unpack1(body)
 	img, div := unpack2(article)
 	assertEquals(t, article.Box().Height, img.Box().Height, img.Box().Width, div.Box().Height, Fl(10))
+}
+
+func TestFlexInlineItemPadding(t *testing.T) {
+	defer tu.CaptureLogs().AssertNoLogs(t)
+
+	// inline items must have the same size as block ones
+	page := renderOnePage(t, `
+      <style>span, div { padding: 0 10px; border-left: 2px solid }</style>
+      <article style="display: flex"><span>ABC</span><div>ABC</div></article>
+      <section style="display: grid; grid-template-columns: auto auto; justify-content: start"><span>ABC</span><div>ABC</div></section>
+    `)
+	html := unpack1(page)
+	body := unpack1(html)
+	for _, container := range body.Box().Children {
+		span, div := unpack2(container)
+		tu.AssertEqual(t, span.Box().Width, div.Box().Width)
+		tu.AssertEqual(t, span.Box().MarginWidth(), div.Box().PositionX)
+		assertText(t, unpack1(span.Box().Children[0]), "ABC")
+	}
 }

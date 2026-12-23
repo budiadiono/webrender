@@ -1308,16 +1308,25 @@ func blockify(box Box, isLayoutFlex bool) Box {
 	var anonymous Box
 	if InlineBlockT.IsInstance(box) {
 		anonymous = BlockBoxAnonymousFrom(box, box.Box().Children)
+		anonymous.Box().IsTableWrapper = box.Box().IsTableWrapper
 	} else if replaced, ok := box.(InlineReplacedBoxITF); ok {
 		replacement := replaced.Replaced().Replacement
 		anonymous = BlockReplacedBoxAnonymousFrom(box, replacement)
-	} else if InlineLevelT.IsInstance(box) {
+	} else if _, isText := box.(*TextBox); isText {
 		anonymous = BlockBoxAnonymousFrom(box, []Box{box})
 		if isLayoutFlex {
 			box.Box().IsFlexItem = false
 		} else {
 			box.Box().IsGridItem = false
 		}
+	} else if InlineFlexT.IsInstance(box) {
+		anonymous = FlexBoxAnonymousFrom(box, box.Box().Children)
+	} else if InlineGridT.IsInstance(box) {
+		anonymous = GridBoxAnonymousFrom(box, box.Box().Children)
+	} else if InlineLevelT.IsInstance(box) {
+		// the new box replaces the inline one : keeping both would apply
+		// the padding, border and margin twice
+		anonymous = BlockBoxAnonymousFrom(box, box.Box().Children)
 	} else {
 		return box
 	}
