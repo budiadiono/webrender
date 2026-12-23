@@ -17,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
-	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -44,30 +43,66 @@ type Token = pa.Token
 
 // StyleFor provides a convenience function `Get` to get the computed styles for an Element.
 type StyleFor struct {
-	cascadedStyles map[utils.ElementKey]cascadedStyle
-	computedStyles map[utils.ElementKey]pr.ElementStyle
-	textContext    text.TextLayoutContext
-	sheets         []sheet
+	// styles of the HTML elements
+	elements map[*utils.HTMLNode]pr.ElementStyle
+
+	// Styles of the pseudo-elements, computed when first needed :
+	// the user agent style sheet declares several pseudo-elements for every element,
+	// but almost none of them are actually used.
+	pseudoCascades map[*utils.HTMLNode]pseudoCascades
+	pseudoElements map[pseudoKey]pr.ElementStyle
+
+	// styles of the pages and their margin boxes
+	pageCascades map[utils.ElementKey]cascadedStyle
+	pages        map[utils.ElementKey]pr.ElementStyle
+
+	root        *utils.HTMLNode
+	baseUrl     string
+	textContext text.TextLayoutContext
+	sheets      []sheet
 }
+
+// the package name html is shadowed in newStyleFor
+const elementNode = html.ElementNode
+
+type pseudoKey struct {
+	element    *utils.HTMLNode
+	pseudoType string
+}
+
+// pseudoCascades stores the cascaded styles of the pseudo-elements of one element,
+// by pseudo type. It is shared between elements and must not be modified.
+type pseudoCascades = map[string]cascadedStyle
+
+// noDeclarations is used for elements without any declaration. It is not nil
+// to distinguish them from anonymous boxes.
+var noDeclarations = cascadedStyle{}
 
 func newStyleFor(html *HTML, sheets []sheet, presentationalHints bool,
 	targetColllector *TargetCollector, textContext text.TextLayoutContext,
 ) *StyleFor {
 	out := StyleFor{
-		cascadedStyles: map[utils.ElementKey]cascadedStyle{},
-		computedStyles: map[utils.ElementKey]pr.ElementStyle{},
+		elements:       map[*utils.HTMLNode]pr.ElementStyle{},
+		pseudoCascades: map[*utils.HTMLNode]pseudoCascades{},
+		pseudoElements: map[pseudoKey]pr.ElementStyle{},
+		pageCascades:   map[utils.ElementKey]cascadedStyle{},
+		pages:          map[utils.ElementKey]pr.ElementStyle{},
+		root:           html.Root,
+		baseUrl:        html.BaseUrl,
 		sheets:         sheets,
 		textContext:    textContext,
 	}
 
 	logger.ProgressLogger.Printf("Step 3 - Applying CSS - %d sheet(s)\n", len(sheets))
 
+	// declarations from the "style" attributes and presentational hints
+	attributes := map[*utils.HTMLNode]cascadedStyle{}
 	for _, styleAttr := range findStyleAttributes(html.Root, presentationalHints, html.BaseUrl) {
 		// Element, declarations, BaseUrl = attributes
-		style, ok := out.cascadedStyles[styleAttr.element.ToKey("")]
+		style, ok := attributes[styleAttr.element]
 		if !ok {
 			style = cascadedStyle{}
-			out.cascadedStyles[styleAttr.element.ToKey("")] = style
+			attributes[styleAttr.element] = style
 		}
 		for _, decl := range validation.PreprocessDeclarations(styleAttr.baseUrl, styleAttr.declaration) {
 			// name, values, importance = decl
@@ -87,74 +122,68 @@ func newStyleFor(html *HTML, sheets []sheet, presentationalHints bool,
 	// Iterate on all elements, even if there is no cascaded style for them.
 	//
 	// Many elements (think of table cells) match exactly the same selectors :
-	// they share the same cascaded style, which is never modified afterwards.
+	// they share the same cascaded styles, which are never modified afterwards.
+	type sharedCascades struct {
+		element cascadedStyle
+		pseudos pseudoCascades
+	}
 	var (
-		matched     []sheetMatch
-		pseudoTypes []string
-		signature   []byte
-		shared      = map[string]cascadedStyle{}
+		matched   []sheetMatch
+		signature []byte
+		shared    = map[string]sharedCascades{}
 	)
 	iter := html.Root.Iter()
 	for iter.HasNext() {
 		element := iter.Next()
-		matched, pseudoTypes = matched[:0], pseudoTypes[:0]
+		if element.Type != elementNode {
+			continue // text and comments have no style
+		}
+
+		matched, signature = matched[:0], signature[:0]
 		for sheetIndex, sh := range sheets {
 			for _, sel := range sh.sheet.matcher.match(element.AsHtmlNode()) {
 				matched = append(matched, sheetMatch{sel, sheetIndex})
-				if !slices.Contains(pseudoTypes, sel.pseudoType) {
-					pseudoTypes = append(pseudoTypes, sel.pseudoType)
+				signature = binary.AppendUvarint(signature, uint64(sheetIndex))
+				signature = binary.AppendUvarint(signature, uint64(sel.index))
+			}
+		}
+
+		cascades, in := shared[string(signature)]
+		if !in {
+			cascades.element = cascadedStyle{}
+			applyMatches(cascades.element, matched, "", sheets)
+			for _, sel := range matched {
+				if _, done := cascades.pseudos[sel.pseudoType]; done || sel.pseudoType == "" {
+					continue
 				}
-			}
-		}
-
-		for _, pseudoType := range pseudoTypes {
-			key := element.ToKey(pseudoType)
-			if style, in := out.cascadedStyles[key]; in {
-				// the element has a "style" attribute (or presentational hints)
-				applyMatches(style, matched, pseudoType, sheets)
-				continue
-			}
-
-			signature = signature[:0]
-			for _, m := range matched {
-				if m.pseudoType == pseudoType {
-					signature = binary.AppendUvarint(signature, uint64(m.sheet))
-					signature = binary.AppendUvarint(signature, uint64(m.index))
+				if cascades.pseudos == nil {
+					cascades.pseudos = pseudoCascades{}
 				}
+				style := cascadedStyle{}
+				applyMatches(style, matched, sel.pseudoType, sheets)
+				cascades.pseudos[sel.pseudoType] = style
 			}
-			style, in := shared[string(signature)]
-			if !in {
-				style = cascadedStyle{}
-				applyMatches(style, matched, pseudoType, sheets)
-				shared[string(signature)] = style
+			shared[string(signature)] = cascades
+		}
+
+		cascaded := cascades.element
+		if style, has := attributes[element]; has {
+			applyMatches(style, matched, "", sheets)
+			cascaded = style
+		}
+
+		out.elements[element] = out.computeStyle(element, cascaded, (*utils.HTMLNode)(element.Parent), "", targetColllector)
+
+		if cascades.pseudos == nil {
+			continue
+		}
+		out.pseudoCascades[element] = cascades.pseudos
+		for pseudoType, cascaded := range cascades.pseudos {
+			// anchors must be known before building the boxes
+			if _, hasAnchor := cascaded[pr.PAnchor.Key()]; hasAnchor {
+				out.pseudoElements[pseudoKey{element, pseudoType}] = out.computeStyle(element, cascaded, element, pseudoType, targetColllector)
 			}
-			out.cascadedStyles[key] = style
 		}
-		out.setComputedStyles(element, (*utils.HTMLNode)(element.Parent), html.Root, "", html.BaseUrl,
-			targetColllector)
-	}
-
-	// Then computed styles for pseudo elements, in any order.
-	// Pseudo-elements inherit from their associated Element so they come
-	// last. Do them in a second pass as there is no easy way to iterate
-	// on the pseudo-elements for a given Element with the current structure
-	// of CascadedStyles. (Keys are (Element, pseudoType) tuples.)
-
-	// Only iterate on pseudo-elements that have cascaded styles. (Others
-	// might as well not exist.)
-	for key := range out.cascadedStyles {
-		// Element, pseudoType
-		if key.PseudoType != "" && !key.IsPageType() {
-			out.setComputedStyles(key.Element, key.Element, html.Root,
-				key.PseudoType, html.BaseUrl, targetColllector)
-			// The pseudo-Element inherits from the Element.
-		}
-	}
-
-	// Clear the cascaded styles, we don't need them anymore. Keep the
-	// dictionary, it is used later for page margins.
-	for k := range out.cascadedStyles {
-		delete(out.cascadedStyles, k)
 	}
 
 	return &out
@@ -191,24 +220,22 @@ func applyMatches(style cascadedStyle, matched []sheetMatch, pseudoType string, 
 	}
 }
 
-// Set the computed values of styles to “Element“.
+// Compute the style of an “element“ (or one of its pseudo-elements), or a page.
 //
-// Take the properties left by “applyStyleRule“ on an Element or
-// pseudo-Element and assign computed values with respect to the cascade,
-// declaration priority (ie. “!important“) and selector specificity.
-func (sf *StyleFor) setComputedStyles(element, parent Element,
-	root *utils.HTMLNode, pseudoType, baseUrl string,
-	targetCollector *TargetCollector,
-) {
+// Take the declarations left by the cascade
+// and assign computed values with respect to the parent style.
+func (sf *StyleFor) computeStyle(element Element, cascaded cascadedStyle, parent *utils.HTMLNode,
+	pseudoType string, targetCollector *TargetCollector,
+) pr.ElementStyle {
 	var (
 		parentStyle pr.ElementStyle
-		rootStyle_  pr.StyleAccessor
+		rootStyle   pr.StyleAccessor
 	)
-	if element == root && pseudoType == "" {
-		if node, ok := parent.(*utils.HTMLNode); parent != nil && (ok && node != nil) {
+	if element == Element(sf.root) && pseudoType == "" {
+		if parent != nil {
 			panic("parent should be nil here")
 		}
-		rootStyle_ = pr.Properties{
+		rootStyle = pr.Properties{
 			// When specified on the font-size property of the Root Element, the
 			// rem units refer to the property’s initial value.
 			pr.PFontSize: pr.InitialValues.GetFontSize(),
@@ -217,36 +244,81 @@ func (sf *StyleFor) setComputedStyles(element, parent Element,
 		if parent == nil {
 			panic("parent shouldn't be nil here")
 		}
-		parentStyle = sf.computedStyles[parent.ToKey("")]
-		rootStyle_ = sf.computedStyles[utils.ElementKey{Element: root, PseudoType: ""}]
+		parentStyle = sf.elements[parent]
+		rootStyle = sf.elements[sf.root]
 	}
-	key := element.ToKey(pseudoType)
-	cascaded, in := sf.cascadedStyles[key]
+	return sf.computeStyleFrom(element, cascaded, parentStyle, rootStyle, pseudoType, targetCollector)
+}
+
+func (sf *StyleFor) computeStyleFrom(element Element, cascaded cascadedStyle, parentStyle pr.ElementStyle,
+	rootStyle pr.StyleAccessor, pseudoType string, targetCollector *TargetCollector,
+) pr.ElementStyle {
+	if cascaded == nil {
+		cascaded = noDeclarations
+	}
+	return computedFromCascaded(element, cascaded, parentStyle,
+		rootStyle, pseudoType, sf.baseUrl, targetCollector, sf.textContext)
+}
+
+// lookup returns nil if there is no style for the given element.
+func (s StyleFor) lookup(element Element, pseudoType string) pr.ElementStyle {
+	node, isNode := element.(*utils.HTMLNode)
+	if !isNode {
+		return s.pages[element.ToKey(pseudoType)]
+	}
+	if pseudoType == "" {
+		return s.elements[node]
+	}
+
+	key := pseudoKey{node, pseudoType}
+	if style, in := s.pseudoElements[key]; in {
+		return style
+	}
+	cascaded, in := s.pseudoCascades[node][pseudoType]
 	if !in {
-		cascaded = cascadedStyle{}
+		return nil
 	}
-	sf.computedStyles[key] = computedFromCascaded(element, cascaded, parentStyle,
-		rootStyle_, pseudoType, baseUrl, targetCollector, sf.textContext)
+	// The pseudo-Element inherits from the Element.
+	style := s.computeStyle(node, cascaded, node, pseudoType, nil)
+	s.pseudoElements[key] = style
+	return style
 }
 
 func (s StyleFor) Get(element Element, pseudoType string) pr.ElementStyle {
-	style := s.computedStyles[element.ToKey(pseudoType)]
+	style := s.lookup(element, pseudoType)
 	if style != nil {
+		zero := pr.ZeroPixels.Tagged()
 		display := style.GetDisplay()
 		if display.Has(pr.Table) && style.GetBorderCollapse() == "collapse" {
 			// Padding do not apply
-			style.SetPaddingTop(pr.ZeroPixels.Tagged())
-			style.SetPaddingBottom(pr.ZeroPixels.Tagged())
-			style.SetPaddingLeft(pr.ZeroPixels.Tagged())
-			style.SetPaddingRight(pr.ZeroPixels.Tagged())
+			if style.GetPaddingTop() != zero {
+				style.SetPaddingTop(zero)
+			}
+			if style.GetPaddingBottom() != zero {
+				style.SetPaddingBottom(zero)
+			}
+			if style.GetPaddingLeft() != zero {
+				style.SetPaddingLeft(zero)
+			}
+			if style.GetPaddingRight() != zero {
+				style.SetPaddingRight(zero)
+			}
 		}
 
 		if d := display.Outside; display.Inside == 0 && display.ListItem == 0 && d.HasTablePrefix() && d != pr.TableCaption {
 			// Margins do not apply
-			style.SetMarginTop(pr.ZeroPixels.Tagged())
-			style.SetMarginBottom(pr.ZeroPixels.Tagged())
-			style.SetMarginLeft(pr.ZeroPixels.Tagged())
-			style.SetMarginRight(pr.ZeroPixels.Tagged())
+			if style.GetMarginTop() != zero {
+				style.SetMarginTop(zero)
+			}
+			if style.GetMarginBottom() != zero {
+				style.SetMarginBottom(zero)
+			}
+			if style.GetMarginLeft() != zero {
+				style.SetMarginLeft(zero)
+			}
+			if style.GetMarginRight() != zero {
+				style.SetMarginRight(zero)
+			}
 		}
 	}
 	return style
@@ -264,10 +336,10 @@ func (s StyleFor) addPageDeclarations(page_T utils.PageElement) {
 					if len(sh.specificity) == 3 {
 						specificity = selector.Specificity{sh.specificity[0], sh.specificity[1], sh.specificity[2]}
 					}
-					style, in := s.cascadedStyles[page_T.ToKey(sel.pseudoType)]
+					style, in := s.pageCascades[page_T.ToKey(sel.pseudoType)]
 					if !in {
 						style = cascadedStyle{}
-						s.cascadedStyles[page_T.ToKey(sel.pseudoType)] = style
+						s.pageCascades[page_T.ToKey(sel.pseudoType)] = style
 					}
 
 					for _, decl := range pageR.declarations {
@@ -697,7 +769,8 @@ func (a *AnonymousStyle) Get(key pr.PropKey) pr.CssProperty {
 
 	var value pr.CssProperty
 	if pr.Inherited.Has(key.KnownProp) || key.Var != "" {
-		value = a.parentStyle.Get(key)
+		// already cached by the parent
+		return a.parentStyle.Get(key)
 	} else if key.KnownProp == pr.PPage {
 		// page is not inherited but taken from the ancestor if 'auto'
 		value = a.parentStyle.Get(key)
@@ -1629,14 +1702,17 @@ func (styleFor StyleFor) SetPageComputedStylesT(pageType utils.PageElement, html
 	// Apply style for page
 	// @page inherits from the Root Element :
 	// http://lists.w3.org/Archives/Public/www-style/2012Jan/1164.html
-	styleFor.setComputedStyles(pageType, html.Root, html.Root, "", html.BaseUrl, nil)
+	key := pageType.ToKey("")
+	rootStyle := styleFor.elements[html.Root]
+	pageStyle := styleFor.computeStyleFrom(pageType, styleFor.pageCascades[key], rootStyle, rootStyle, "", nil)
+	styleFor.pages[key] = pageStyle
 
 	// Apply style for page pseudo-elements (margin boxes)
-	for key := range styleFor.cascadedStyles {
+	for key, cascaded := range styleFor.pageCascades {
 		// Element, pseudoType = key
 		if key.PseudoType != "" && key.PageType == pageType {
 			// The pseudo-Element inherits from the Element.
-			styleFor.setComputedStyles(key.PageType, key.PageType, html.Root, key.PseudoType, html.BaseUrl, nil)
+			styleFor.pages[key] = styleFor.computeStyleFrom(pageType, cascaded, pageStyle, rootStyle, key.PseudoType, nil)
 		}
 	}
 }
